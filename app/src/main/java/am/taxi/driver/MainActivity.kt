@@ -1,0 +1,308 @@
+package am.taxi.driver
+
+import android.Manifest
+import android.app.Activity
+import android.app.TimePickerDialog
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Typeface
+import android.location.Location
+import android.location.LocationManager
+import android.os.Bundle
+import android.text.InputType
+import android.util.TypedValue
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Calendar
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+class MainActivity : Activity() {
+
+    private val gpsLabel = "Իմ գտնվելու վայրը"
+
+    private lateinit var fromEdit: EditText
+    private lateinit var toEdit: EditText
+    private lateinit var timeBtn: Button
+    private lateinit var calcBtn: Button
+    private lateinit var resultView: TextView
+
+    private val prefs by lazy { getSharedPreferences("tariff", Context.MODE_PRIVATE) }
+    private val executor = Executors.newSingleThreadExecutor()
+
+    private var hour = 0
+    private var minute = 0
+    private var myLat: Double? = null
+    private var myLon: Double? = null
+
+    // key, label, default
+    private val settings = listOf(
+        Triple("base", "Մեկնարկային գին (դրամ)", "500"),
+        Triple("km", "1 կմ-ի գին (դրամ)", "120"),
+        Triple("min", "1 րոպեի գին (դրամ)", "20"),
+        Triple("minfare", "Նվազագույն գին (դրամ)", "600"),
+        Triple("night", "Գիշերային գործակից (23:00–06:00)", "1.3"),
+        Triple("rush", "Խցանումի գործակից (08:00–10:00, 17:00–19:00)", "1.15")
+    )
+    private val settingEdits = LinkedHashMap<String, EditText>()
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun lp(top: Int = 8) = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT
+    ).apply { topMargin = dp(top) }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(24), dp(16), dp(24))
+        }
+        setContentView(ScrollView(this).apply { addView(root) })
+
+        val title = TextView(this).apply {
+            text = "Տաքսի հաշվիչ"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        root.addView(title, lp())
+
+        fromEdit = EditText(this).apply {
+            hint = "Որտեղից (հասցե)"
+            setSingleLine(true)
+        }
+        root.addView(fromEdit, lp(16))
+
+        val gpsBtn = Button(this).apply {
+            text = "📍 Իմ տեղը"
+            setOnClickListener { useMyLocation() }
+        }
+        root.addView(gpsBtn, lp())
+
+        toEdit = EditText(this).apply {
+            hint = "Ու՞ր (հասցե)"
+            setSingleLine(true)
+        }
+        root.addView(toEdit, lp(16))
+
+        val cal = Calendar.getInstance()
+        hour = cal.get(Calendar.HOUR_OF_DAY)
+        minute = cal.get(Calendar.MINUTE)
+
+        val timeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        timeBtn = Button(this).apply {
+            setOnClickListener {
+                TimePickerDialog(this@MainActivity, { _, h, m ->
+                    hour = h
+                    minute = m
+                    updateTimeText()
+                }, hour, minute, true).show()
+            }
+        }
+        val nowBtn = Button(this).apply {
+            text = "Հիմա"
+            setOnClickListener {
+                val c = Calendar.getInstance()
+                hour = c.get(Calendar.HOUR_OF_DAY)
+                minute = c.get(Calendar.MINUTE)
+                updateTimeText()
+            }
+        }
+        timeRow.addView(timeBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        timeRow.addView(nowBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(timeRow, lp())
+        updateTimeText()
+
+        calcBtn = Button(this).apply {
+            text = "Հաշվել գինը"
+            setOnClickListener { calculate() }
+        }
+        root.addView(calcBtn, lp(16))
+
+        resultView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setPadding(0, dp(16), 0, dp(16))
+        }
+        root.addView(resultView, lp())
+
+        val settingsTitle = TextView(this).apply {
+            text = "Սակագին (կարելի է փոխել)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        root.addView(settingsTitle, lp(24))
+
+        for ((key, label, def) in settings) {
+            root.addView(TextView(this).apply { text = label }, lp(12))
+            val ed = EditText(this).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                setText(prefs.getString(key, def))
+                setSingleLine(true)
+            }
+            settingEdits[key] = ed
+            root.addView(ed, lp(0))
+        }
+
+        val saveBtn = Button(this).apply {
+            text = "Պահպանել սակագինը"
+            setOnClickListener {
+                val e = prefs.edit()
+                for ((k, ed) in settingEdits) e.putString(k, ed.text.toString().trim())
+                e.apply()
+                toast("Պահպանվեց")
+            }
+        }
+        root.addView(saveBtn, lp(16))
+    }
+
+    private fun updateTimeText() {
+        timeBtn.text = "🕒 Ժամ՝ " + String.format(Locale.US, "%02d:%02d", hour, minute)
+    }
+
+    private fun useMyLocation() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), 1)
+            return
+        }
+        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        var best: Location? = null
+        for (p in lm.getProviders(true)) {
+            val l = try {
+                lm.getLastKnownLocation(p)
+            } catch (e: SecurityException) {
+                null
+            }
+            if (l != null && (best == null || l.accuracy < best.accuracy)) best = l
+        }
+        if (best == null) {
+            toast("Տեղը չգտա։ Բացիր քարտեզը մի պահ և նորից փորձիր։")
+            return
+        }
+        myLat = best.latitude
+        myLon = best.longitude
+        fromEdit.setText(gpsLabel)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            useMyLocation()
+        }
+    }
+
+    private fun num(key: String, def: Double): Double =
+        prefs.getString(key, null)?.replace(',', '.')?.toDoubleOrNull() ?: def
+
+    private fun fmt(n: Int) = String.format(Locale.US, "%,d", n).replace(',', ' ')
+
+    private fun calculate() {
+        val from = fromEdit.text.toString().trim()
+        val to = toEdit.text.toString().trim()
+        if (from.isEmpty() || to.isEmpty()) {
+            toast("Գրիր երկու հասցեները")
+            return
+        }
+        val h = hour
+        val mi = minute
+        calcBtn.isEnabled = false
+        resultView.text = "Հաշվում եմ…"
+
+        executor.execute {
+            try {
+                val la = myLat
+                val lo = myLon
+                val a: Pair<Double, Double> =
+                    if (from == gpsLabel && la != null && lo != null) Pair(la, lo)
+                    else geocode(from) ?: throw Exception("Չգտա հասցեն՝ $from")
+                Thread.sleep(1100)
+                val b = geocode(to) ?: throw Exception("Չգտա հասցեն՝ $to")
+
+                val r = route(a, b)
+                val km = r.first / 1000.0
+                val minutes = r.second / 60.0
+
+                val base = num("base", 500.0)
+                val perKm = num("km", 120.0)
+                val perMin = num("min", 20.0)
+                val minFare = num("minfare", 600.0)
+
+                var mult = 1.0
+                var reason = ""
+                if (h >= 23 || h < 6) {
+                    mult = num("night", 1.3)
+                    reason = "գիշերային"
+                } else if (h in 8..9 || h in 17..18) {
+                    mult = num("rush", 1.15)
+                    reason = "խցանումի ժամ"
+                }
+
+                val raw = max(minFare, base + perKm * km + perMin * minutes) * mult
+                val price = (raw / 50.0).roundToInt() * 50
+
+                val sb = StringBuilder()
+                sb.append("Գին՝ ").append(fmt(price)).append(" դրամ\n\n")
+                sb.append("Ճանապարհ՝ ").append(String.format(Locale.US, "%.1f", km))
+                    .append(" կմ, մոտ ").append(minutes.roundToInt()).append(" րոպե\n")
+                sb.append("Ժամ՝ ").append(String.format(Locale.US, "%02d:%02d", h, mi)).append("\n")
+                if (mult != 1.0) sb.append("Գործակից՝ ×").append(mult).append(" (").append(reason).append(")\n")
+
+                runOnUiThread {
+                    resultView.text = sb.toString()
+                    calcBtn.isEnabled = true
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    resultView.text = "Սխալ՝ " + (e.message ?: "ինտերնետ չկա")
+                    calcBtn.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun httpGet(url: String): String {
+        val c = URL(url).openConnection() as HttpURLConnection
+        c.setRequestProperty("User-Agent", "TaxiDriverArmenia/1.0 (personal app)")
+        c.connectTimeout = 10000
+        c.readTimeout = 15000
+        val code = c.responseCode
+        if (code != 200) throw Exception("Սերվերի սխալ $code")
+        return c.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    // returns (lat, lon)
+    private fun geocode(q: String): Pair<Double, Double>? {
+        val url = "https://nominatim.openstreetmap.org/search?format=json&limit=1" +
+            "&countrycodes=am&accept-language=hy&viewbox=44.35,40.30,44.65,40.05" +
+            "&q=" + URLEncoder.encode(q, "UTF-8")
+        val arr = JSONArray(httpGet(url))
+        if (arr.length() == 0) return null
+        val o = arr.getJSONObject(0)
+        return Pair(o.getString("lat").toDouble(), o.getString("lon").toDouble())
+    }
+
+    // returns (distance meters, duration seconds)
+    private fun route(a: Pair<Double, Double>, b: Pair<Double, Double>): Pair<Double, Double> {
+        val url = "https://router.project-osrm.org/route/v1/driving/" +
+            "${a.second},${a.first};${b.second},${b.first}?overview=false"
+        val o = JSONObject(httpGet(url))
+        if (o.getString("code") != "Ok") throw Exception("Ճանապարհը չգտա")
+        val r = o.getJSONArray("routes").getJSONObject(0)
+        return Pair(r.getDouble("distance"), r.getDouble("duration"))
+    }
+}
