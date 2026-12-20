@@ -13,6 +13,7 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -31,7 +32,7 @@ import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
 
-    private class StopRow(val view: LinearLayout, val addr: EditText, val wait: EditText)
+    private class StopRow(val view: LinearLayout, val addr: EditText, val wait: EditText, val out: CheckBox)
 
     private val gpsLabel = "Իմ գտնվելու վայրը"
 
@@ -53,15 +54,18 @@ class MainActivity : Activity() {
     private var myLat: Double? = null
     private var myLon: Double? = null
 
-    // key, label, default
+    // key, label, default (Yandex Go Yerevan, Start class)
     private val settings = listOf(
-        Triple("base", "Մեկնարկային գին (դրամ)", "500"),
-        Triple("km", "1 կմ-ի գին (դրամ)", "120"),
-        Triple("min", "1 րոպեի գին (դրամ)", "20"),
-        Triple("minfare", "Նվազագույն գին (դրամ)", "600"),
-        Triple("wait", "1 ժամ սպասման գին (դրամ)", "3000"),
-        Triple("night", "Գիշերային գործակից (23:00–06:00)", "1.3"),
-        Triple("rush", "Խցանումի գործակից (08:00–10:00, 17:00–19:00)", "1.15")
+        Triple("minprice", "Նվազագույն գին (դրամ)", "300"),
+        Triple("inclkm", "Նվազագույնի մեջ ներառված կմ", "1"),
+        Triple("inclmin", "Նվազագույնի մեջ ներառված րոպե", "2.5"),
+        Triple("citykm", "Քաղաքում՝ 1 կմ-ի գին (դրամ)", "60"),
+        Triple("citymin", "Քաղաքում՝ 1 րոպեի գին (դրամ)", "15"),
+        Triple("subkm", "Քաղաքից դուրս՝ 1 կմ-ի գին (դրամ)", "130"),
+        Triple("submin", "Քաղաքից դուրս՝ 1 րոպեի գին (դրամ)", "15"),
+        Triple("waitmin", "Սպասում՝ 1 րոպեի գին (դրամ)", "25"),
+        Triple("night", "Գիշերային գործակից (23:00–06:00)", "1"),
+        Triple("rush", "Խցանումի գործակից (08:00–10:00, 17:00–19:00)", "1")
     )
     private val settingEdits = LinkedHashMap<String, EditText>()
 
@@ -189,6 +193,7 @@ class MainActivity : Activity() {
     }
 
     private fun addStopRow() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val addr = EditText(this).apply {
             hint = "Կանգառ (հասցե)"
@@ -200,20 +205,23 @@ class MainActivity : Activity() {
             setSingleLine(true)
         }
         val del = Button(this).apply { text = "✕" }
-        val sr = StopRow(row, addr, wait)
+        val out = CheckBox(this).apply { text = "Քաղաքից դուրս (դեպի այս կանգառ)" }
+        val sr = StopRow(box, addr, wait, out)
         del.setOnClickListener {
             if (stopRows.size <= 1) {
                 toast("Պետք է առնվազն մեկ կանգառ")
             } else {
-                stopsContainer.removeView(row)
+                stopsContainer.removeView(box)
                 stopRows.remove(sr)
             }
         }
         row.addView(addr, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(wait, LinearLayout.LayoutParams(dp(110), ViewGroup.LayoutParams.WRAP_CONTENT))
         row.addView(del, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        box.addView(row, lp(0))
+        box.addView(out, lp(0))
         stopRows.add(sr)
-        stopsContainer.addView(row, lp(4))
+        stopsContainer.addView(box, lp(8))
     }
 
     private fun updateTimeText() {
@@ -263,7 +271,7 @@ class MainActivity : Activity() {
             return
         }
         val stops = stopRows
-            .map { Pair(it.addr.text.toString().trim(), it.wait.text.toString().trim().toIntOrNull() ?: 0) }
+            .map { Triple(it.addr.text.toString().trim(), it.wait.text.toString().trim().toIntOrNull() ?: 0, it.out.isChecked) }
             .filter { it.first.isNotEmpty() }
         if (stops.isEmpty()) {
             toast("Գրիր առնվազն մեկ կանգառ")
@@ -271,7 +279,7 @@ class MainActivity : Activity() {
         }
         val h = hour
         val mi = minute
-        val waitMin = stops.sumOf { it.second }
+        val waitMin = stops.fold(0) { acc, s -> acc + s.second }
 
         calcBtn.isEnabled = false
         resultView.text = "Հաշվում եմ…"
@@ -290,29 +298,52 @@ class MainActivity : Activity() {
                     points.add(geocodeCached(s.first) ?: throw Exception("Չգտա հասցեն՝ ${s.first}"))
                 }
 
-                val r = route(points)
-                val km = r.first / 1000.0
-                val minutes = r.second / 60.0
+                val legs = route(points)
 
-                val base = num("base", 500.0)
-                val perKm = num("km", 120.0)
-                val perMin = num("min", 20.0)
-                val minFare = num("minfare", 600.0)
-                val waitPerHour = num("wait", 3000.0)
+                var cityKm = 0.0
+                var cityMin = 0.0
+                var subKm = 0.0
+                var subMin = 0.0
+                for (i in legs.indices) {
+                    val legKm = legs[i].first / 1000.0
+                    val legMin = legs[i].second / 60.0
+                    val outside = i < stops.size && stops[i].third
+                    if (outside) {
+                        subKm += legKm
+                        subMin += legMin
+                    } else {
+                        cityKm += legKm
+                        cityMin += legMin
+                    }
+                }
+                val km = cityKm + subKm
+                val minutes = cityMin + subMin
+
+                val minPrice = num("minprice", 300.0)
+                val inclKm = num("inclkm", 1.0)
+                val inclMin = num("inclmin", 2.5)
+                val cityKmPrice = num("citykm", 60.0)
+                val cityMinPrice = num("citymin", 15.0)
+                val subKmPrice = num("subkm", 130.0)
+                val subMinPrice = num("submin", 15.0)
+                val waitPerMin = num("waitmin", 25.0)
 
                 var mult = 1.0
                 var reason = ""
                 if (h >= 23 || h < 6) {
-                    mult = num("night", 1.3)
+                    mult = num("night", 1.0)
                     reason = "գիշերային"
                 } else if (h in 8..9 || h in 17..18) {
-                    mult = num("rush", 1.15)
+                    mult = num("rush", 1.0)
                     reason = "խցանումի ժամ"
                 }
 
-                val rawTrip = max(minFare, base + perKm * km + perMin * minutes) * mult
+                val cost = cityKm * cityKmPrice + cityMin * cityMinPrice +
+                    subKm * subKmPrice + subMin * subMinPrice
+                val included = inclKm * cityKmPrice + inclMin * cityMinPrice
+                val rawTrip = (minPrice + max(0.0, cost - included)) * mult
                 val tripPrice = (rawTrip / 50.0).roundToInt() * 50
-                val waitPrice = ((waitPerHour * waitMin / 60.0) / 50.0).roundToInt() * 50
+                val waitPrice = ((waitPerMin * waitMin) / 50.0).roundToInt() * 50
                 val total = tripPrice + waitPrice
 
                 val sb = StringBuilder()
@@ -320,6 +351,9 @@ class MainActivity : Activity() {
                 sb.append("Ճանապարհ՝ ").append(fmt(tripPrice)).append(" դրամ (")
                     .append(String.format(Locale.US, "%.1f", km))
                     .append(" կմ, մոտ ").append(minutes.roundToInt()).append(" րոպե)\n")
+                if (subKm > 0.0) {
+                    sb.append("Քաղաքից դուրս՝ ").append(String.format(Locale.US, "%.1f", subKm)).append(" կմ\n")
+                }
                 sb.append("Կանգառներ՝ ").append(stops.size).append("\n")
                 if (waitMin > 0) {
                     sb.append("Սպասում՝ ").append(waitMin / 60).append(" ժ ").append(waitMin % 60)
@@ -375,13 +409,18 @@ class MainActivity : Activity() {
         return Pair(o.getString("lat").toDouble(), o.getString("lon").toDouble())
     }
 
-    // returns (distance meters, duration seconds) through all points in order
-    private fun route(pts: List<Pair<Double, Double>>): Pair<Double, Double> {
+    // returns one (distance meters, duration seconds) pair per leg, in order
+    private fun route(pts: List<Pair<Double, Double>>): List<Pair<Double, Double>> {
         val coords = pts.joinToString(";") { "${it.second},${it.first}" }
         val url = "https://router.project-osrm.org/route/v1/driving/" + coords + "?overview=false"
         val o = JSONObject(httpGet(url))
         if (o.getString("code") != "Ok") throw Exception("Ճանապարհը չգտա")
-        val r = o.getJSONArray("routes").getJSONObject(0)
-        return Pair(r.getDouble("distance"), r.getDouble("duration"))
+        val legs = o.getJSONArray("routes").getJSONObject(0).getJSONArray("legs")
+        val res = mutableListOf<Pair<Double, Double>>()
+        for (i in 0 until legs.length()) {
+            val l = legs.getJSONObject(i)
+            res.add(Pair(l.getDouble("distance"), l.getDouble("duration")))
+        }
+        return res
     }
 }
